@@ -211,3 +211,105 @@ async def test_multiple_providers_all_complete():
     # Check we got deltas from all providers
     delta_texts = {e.text for e in events if e.type is EventType.MODEL_DELTA}
     assert delta_texts == {"text0", "text1", "text2"}
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_partial_consumption():
+    """Verify providers are cleaned up when consumer disconnects mid-stream."""
+    provider = LifecycleProvider(
+        "slow",
+        [
+            ProviderEvent(EventType.MODEL_DELTA, "slow", "demo", text="chunk1"),
+            ProviderEvent(EventType.MODEL_DELTA, "slow", "demo", text="chunk2"),
+            ProviderEvent(EventType.MODEL_DELTA, "slow", "demo", text="chunk3"),
+        ],
+        delay=0.1,
+    )
+    council = Council([provider])
+    request = ProviderRequest("demo", [{"role": "user", "content": "hi"}])
+
+    stream = council.ask(request)
+    events_received = []
+    async for event in stream:
+        events_received.append(event)
+        # Stop after receiving the first delta
+        if event.type is EventType.MODEL_DELTA:
+            await stream.aclose()
+            break
+
+    # Should have received REQUEST_STARTED, MODEL_STARTED, and one MODEL_DELTA
+    assert len(events_received) == 3
+    assert events_received[0].type is EventType.REQUEST_STARTED
+    assert events_received[1].type is EventType.MODEL_STARTED
+    assert events_received[2].type is EventType.MODEL_DELTA
+
+    # Provider should be cancelled
+    await asyncio.wait_for(provider.cancelled.wait(), timeout=1.0)
+    await asyncio.wait_for(provider.completed.wait(), timeout=1.0)
+
+
+@pytest.mark.asyncio
+async def test_cancel_with_queued_events():
+    """Verify cleanup works when events are already in the queue."""
+    # Fast provider that produces events quickly
+    provider = LifecycleProvider(
+        "fast",
+        [
+            ProviderEvent(EventType.MODEL_DELTA, "fast", "demo", text=f"e{i}")
+            for i in range(10)
+        ],
+        delay=0.001,  # Very fast
+    )
+    council = Council([provider])
+    request = ProviderRequest("demo", [{"role": "user", "content": "hi"}])
+
+    stream = council.ask(request)
+    # Get first event
+    first = await stream.__anext__()
+    assert first.type is EventType.REQUEST_STARTED
+
+    # Give provider time to fill the queue
+    await asyncio.sleep(0.05)
+
+    # Close while queue has pending events
+    await stream.aclose()
+
+    # Provider should complete (either naturally or via cancellation)
+    await asyncio.wait_for(provider.completed.wait(), timeout=1.0)
+
+
+@pytest.mark.asyncio
+async def test_semaphore_strict_batching():
+    """Verify semaphore enforces strict batching of provider execution."""
+    execution_order = []
+
+    class OrderTrackingProvider(Provider):
+        def __init__(self, name: str):
+            self.name = name
+
+        async def stream(self, request: ProviderRequest):
+            execution_order.append(("start", self.name))
+            await asyncio.sleep(0.05)
+            execution_order.append(("end", self.name))
+            yield ProviderEvent(EventType.MODEL_DELTA, self.name, request.model, text="x")
+
+    providers = [OrderTrackingProvider(f"p{i}") for i in range(4)]
+    council = Council(providers, max_concurrency=2)
+    request = ProviderRequest("demo", [{"role": "user", "content": "hi"}])
+
+    events = [event async for event in council.ask(request)]
+
+    # Verify we got completion
+    assert any(e.type is EventType.REQUEST_COMPLETED for e in events)
+
+    # Check that at most 2 providers were running concurrently
+    # by tracking concurrent count
+    concurrent = 0
+    max_concurrent = 0
+    for action, name in execution_order:
+        if action == "start":
+            concurrent += 1
+            max_concurrent = max(max_concurrent, concurrent)
+        elif action == "end":
+            concurrent -= 1
+    assert max_concurrent <= 2, f"Max concurrent was {max_concurrent}, expected <= 2"

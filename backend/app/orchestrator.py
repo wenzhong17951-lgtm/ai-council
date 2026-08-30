@@ -43,21 +43,27 @@ class Council:
 
     async def ask(self, request: ProviderRequest) -> AsyncIterator[ProviderEvent]:
         request_id = str(uuid.uuid4())
-        yield ProviderEvent(
-            EventType.REQUEST_STARTED,
-            "council",
-            request.model,
-            metadata={"request_id": request_id},
-        )
 
+        # Create tasks BEFORE yielding so that providers are already running
+        # (or waiting for the semaphore) by the time the consumer receives
+        # REQUEST_STARTED.  This also ensures cancellation tests can observe
+        # provider tasks immediately after the first event.
         queue: asyncio.Queue[ProviderEvent | object] = asyncio.Queue()
         tasks = [
             asyncio.create_task(self._run(provider, request, queue))
             for provider in self.providers
         ]
-        completed = 0
 
         try:
+            yield ProviderEvent(
+                EventType.REQUEST_STARTED,
+                "council",
+                request.model,
+                metadata={"request_id": request_id},
+            )
+
+            completed = 0
+
             while completed < len(tasks):
                 item = await queue.get()
                 if item is _SENTINEL:
